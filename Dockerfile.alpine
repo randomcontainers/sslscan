@@ -1,0 +1,111 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=alpine:3.24
+
+FROM ${BASE_IMAGE} AS build
+SHELL ["/bin/ash", "-euo", "pipefail", "-c"]
+RUN apk add --no-cache \
+      build-base \
+      ca-certificates \
+      git \
+      openssl-dev \
+      scanelf
+
+# sslscan attaches only a Windows build to its releases and does not sign its
+# tags, so the release tag is cloned and must point to the commit pinned in
+# package.yml.
+ARG VERSION
+ARG SOURCE_COMMIT
+RUN printf '%s\n' "${VERSION}" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' \
+      || { echo "unexpected VERSION: ${VERSION}" >&2; exit 1; }; \
+    printf '%s\n' "${SOURCE_COMMIT}" | grep -Eqx '[0-9a-f]{40}' \
+      || { echo "SOURCE_COMMIT must be a full commit id" >&2; exit 1; }; \
+    git -c advice.detachedHead=false clone --quiet --depth 1 --branch "${VERSION}" \
+      https://github.com/rbsec/sslscan.git /src/sslscan; \
+    test "$(git -C /src/sslscan rev-parse HEAD)" = "${SOURCE_COMMIT}" \
+      || { echo "tag ${VERSION} is not commit ${SOURCE_COMMIT}" >&2; exit 1; }; \
+    test "$(awk '/^Version: / { print $2; exit }' /src/sslscan/Changelog)" = "${VERSION}" \
+      || { echo "Changelog does not start with version ${VERSION}" >&2; exit 1; }
+
+# sslscan links the distro's OpenSSL. Upstream's "make static" would clone and
+# build its own OpenSSL instead. CFLAGS comes from the environment, so the
+# Makefile still adds its hardening flags to it, and GIT_VERSION replaces the
+# version that the Makefile reads from git. Alpine builds OpenSSL without
+# compression, so sslscan skips its TLS compression (CRIME) check here;
+# buildinfo records whether the check is compiled in.
+ARG JOBS
+WORKDIR /src/sslscan
+RUN CFLAGS='-O2' make -j"${JOBS:-$(nproc)}" sslscan GIT_VERSION="${VERSION}" | tee /tmp/make.log; \
+    install -D -m 0755 sslscan /out/usr/local/bin/sslscan; \
+    strip /out/usr/local/bin/sslscan; \
+    if printf '#include <openssl/opensslconf.h>\n#if defined(OPENSSL_NO_COMP) || defined(OPENSSL_NO_ZLIB)\n#error OpenSSL has no zlib compression\n#endif\n' \
+        | cc -E -x c - > /dev/null 2>&1; then \
+      echo yes > /tmp/compression; \
+    else \
+      echo no > /tmp/compression; \
+    fi
+
+ARG BASE_IMAGE
+# The binary must load the distro's libssl and libcrypto and report the release
+# version. The license notice, with the OpenSSL linking exception, is the
+# header comment of sslscan.c. licenses/ holds the Apache License 2.0 and a
+# notice for the OCSP and serial number printing code that sslscan copied from
+# OpenSSL; the source tree has neither. runtime-deps lists the so: names
+# sslscan needs, plus the packages in runtime-deps.alpine.
+RUN --mount=type=bind,source=runtime-deps.alpine,target=/tmp/runtime-deps.extra \
+    --mount=type=bind,source=licenses,target=/tmp/licenses.extra \
+    readelf -d /out/usr/local/bin/sslscan > /tmp/dynamic; \
+    for lib in libssl libcrypto; do \
+      grep -Eq "NEEDED.*\[${lib}\.so\.[0-9]+\]" /tmp/dynamic \
+        || { echo "sslscan does not load ${lib}" >&2; exit 1; }; \
+    done; \
+    /out/usr/local/bin/sslscan --version > /tmp/sslscan-version; \
+    printf '%s\n' "${VERSION}" > /tmp/expected-version; \
+    head -n 1 /tmp/sslscan-version | cmp -s /tmp/expected-version - \
+      || { cat /tmp/sslscan-version >&2; exit 1; }; \
+    sed -n 2p /tmp/sslscan-version | grep -q '^OpenSSL [0-9]' \
+      || { cat /tmp/sslscan-version >&2; exit 1; }; \
+    meta=/out/usr/local/share/randomcontainers/sslscan; \
+    mkdir -p "$meta/licenses"; \
+    cp LICENSE "$meta/licenses/LICENSE"; \
+    awk '/\/\*/ { c = 1; b = "" } c { b = b $0 "\n" } c && /\*\// { c = 0; if (b ~ /Copyright/) { printf "%s", b; exit } }' \
+      sslscan.c > "$meta/licenses/NOTICE"; \
+    grep -q 'special exception' "$meta/licenses/NOTICE"; \
+    cp /tmp/licenses.extra/LICENSE.openssl /tmp/licenses.extra/NOTICE.openssl "$meta/licenses/"; \
+    grep -q 'Apache License' "$meta/licenses/LICENSE.openssl"; \
+    grep -q 'OpenSSL Project Authors' "$meta/licenses/NOTICE.openssl"; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://github.com/rbsec/sslscan.git@${SOURCE_COMMIT}" \
+      "https://github.com/rbsec/sslscan/tree/${SOURCE_COMMIT}" \
+      "https://github.com/randomcontainers/sslscan/releases/tag/v${VERSION}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(cc --version | head -n 1)"; \
+      echo "commit: ${SOURCE_COMMIT}"; \
+      echo "build: $(grep -m 1 ' -o sslscan ' /tmp/make.log)"; \
+      echo "tls-compression: $(cat /tmp/compression)"; \
+      cat /tmp/sslscan-version; \
+    } > "$meta/buildinfo"; \
+    scanelf --needed --nobanner --format '%n#p' --recursive /out/usr/local | tr ',' '\n' | LC_ALL=C sort -u > /tmp/needed; \
+    grep -q '^libssl\.so\.' /tmp/needed; \
+    while read -r so; do \
+      if [ -n "$so" ] && [ -z "$(find /out -name "$so" -print -quit)" ]; then echo "so:$so"; fi; \
+    done < /tmp/needed > /tmp/elf-deps; \
+    LC_ALL=C sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+RUN --mount=type=bind,from=build,source=/out/usr/local/share/randomcontainers/sslscan/runtime-deps,target=/tmp/runtime-deps \
+    set -eu; \
+    xargs apk add --no-cache ca-certificates tini tzdata < /tmp/runtime-deps; \
+    addgroup -g 1000 app; \
+    adduser -D -u 1000 -G app app; \
+    install -d -m 1777 /work /cache
+COPY --link --from=build /out/usr/local/ /usr/local/
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "sslscan"]
+CMD ["--help"]
