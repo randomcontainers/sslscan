@@ -1,0 +1,1 @@
+sslscan.c and sslscan.h contain code from OpenSSL: functions that print OCSP responses and certificate serial numbers, from crypto/ocsp/ocsp_prn.c and crypto/asn1/t_x509.c (now crypto/x509/t_x509.c), and OCSP structure definitions from crypto/ocsp/ocsp_local.h. Copyright The OpenSSL Project Authors. Licensed under the Apache License 2.0, a copy of which is in LICENSE.openssl.
