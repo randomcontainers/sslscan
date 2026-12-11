@@ -1,0 +1,208 @@
+name: sslscan
+title: sslscan
+summary: Lists the SSL/TLS versions, cipher suites and key exchange groups a server accepts, and checks its certificate, Heartbleed and TLS fallback.
+homepage: https://github.com/rbsec/sslscan
+# sslscan is GPL-3.0-or-later with an exception that allows linking it with
+# OpenSSL, stated in the header of each source file.
+# Apache-2.0: the OCSP and serial number printing code copied from OpenSSL.
+license: GPL-3.0-or-later WITH cryptsetup-OpenSSL-exception AND Apache-2.0
+# The GPL requires the source of the compiled program to be available.
+source-release: true
+upstream:
+  source: github-release
+  repository: rbsec/sslscan
+  # Release tags look like 2.2.4.
+  tag-pattern: '^(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 2.2.4
+  # The only release asset is a Windows build and the tags are not signed,
+  # so the build clones the tag and checks that it is this commit.
+  git:
+    url: https://github.com/rbsec/sslscan.git
+    tag: '{version}'
+    commit: ff6763d411e02fbf44a307a0f1492f2f0052807e
+image:
+  entrypoint: [sslscan]
+  cmd: [--help]
+test:
+  - |
+    sslscan --version > version.txt
+    first=$(sed -n 1p version.txt)
+    second=$(sed -n 2p version.txt)
+    lines=$(awk 'END { print NR }' version.txt)
+    if [ "$first" != "$VERSION" ] || [ "$lines" != 2 ]; then
+      echo "expected $VERSION and an OpenSSL version, got:" >&2
+      cat version.txt >&2
+      exit 1
+    fi
+    case "$second" in
+      "OpenSSL "[0-9]*) ;;
+      *) echo "unexpected OpenSSL version line: $second" >&2; exit 1 ;;
+    esac
+    path=$(command -v sslscan)
+    test "$path" = /usr/local/bin/sslscan || { echo "sslscan is $path" >&2; exit 1; }
+    sslscan --help > help.txt
+    grep -Fq -- --starttls-smtp help.txt || { cat help.txt >&2; exit 1; }
+  - |
+    # Nothing listens on ports 1 and 2 of the container's loopback. sslscan
+    # reports each target it cannot reach on standard error and in the XML
+    # file, and still exits with 0. With --targets, the XML file always ends
+    # with an error saying the targets file does not exist: printf_error in
+    # sslscan.h is two statements, so the else before it guards only the first.
+    printf '%s\n' 127.0.0.1:1 127.0.0.1:2 > targets.txt
+    sslscan --no-colour --xml=closed.xml --targets=targets.txt > closed.txt 2> closed.err
+    for port in 1 2; do
+      echo "ERROR: Could not open a connection to host 127.0.0.1 (127.0.0.1) on port $port (connect: Connection refused)."
+    done > closed.err.expected
+    if ! cmp -s closed.err.expected closed.err; then
+      echo expected: >&2; cat closed.err.expected >&2; echo got: >&2; cat closed.err >&2
+      exit 1
+    fi
+    {
+      echo '<?xml version="1.0" encoding="UTF-8"?>'
+      echo "<document title=\"SSLScan Results\" version=\"$VERSION\" web=\"http://github.com/rbsec/sslscan\">"
+      for port in 1 2; do
+        echo "  <error><![CDATA[Could not open a connection to host 127.0.0.1 (127.0.0.1) on port $port (connect: Connection refused).]]></error>"
+      done
+      echo '  <error><![CDATA[Targets file targets.txt does not exist.]]></error>'
+      echo '</document>'
+    } > closed.xml.expected
+    if ! cmp -s closed.xml.expected closed.xml; then
+      echo expected: >&2; cat closed.xml.expected >&2; echo got: >&2; cat closed.xml >&2
+      exit 1
+    fi
+    test "$(sed -n 1p closed.txt)" = "Version: $VERSION" || { cat closed.txt >&2; exit 1; }
+  - |
+    # openssl s_server on loopback with a P-256 ECDSA certificate, TLS 1.2
+    # and 1.3 only, one cipher suite for each and one key exchange group, so
+    # that the results do not depend on the distro's OpenSSL defaults.
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -keyout tls.key -out tls.crt \
+      -subj /CN=localhost -addext subjectAltName=DNS:localhost -days 1 2> req.err || { cat req.err >&2; exit 1; }
+    : > server.log
+    openssl s_server -accept 127.0.0.1:8443 -www -cert tls.crt -key tls.key -no_tls1 -no_tls1_1 \
+      -cipher ECDHE-ECDSA-AES128-GCM-SHA256 -ciphersuites TLS_AES_256_GCM_SHA384 -groups secp256r1 \
+      > server.log 2>&1 &
+    server=$!
+    i=0
+    until grep -q '^ACCEPT' server.log; do
+      i=$((i + 1))
+      if [ "$i" -gt 30 ]; then echo 's_server did not start' >&2; cat server.log >&2; exit 1; fi
+      sleep 1
+    done
+    sslscan --no-colour --xml=scan.xml 127.0.0.1:8443 > scan.txt 2> scan.err
+    kill "$server" 2> /dev/null || true
+    fail() { echo "$1" >&2; cat scan.txt scan.err >&2; exit 1; }
+    for line in 'Connected to 127.0.0.1' 'Testing SSL server 127.0.0.1 on port 8443 using SNI name 127.0.0.1' \
+        'SSLv2     disabled' 'SSLv3     disabled' 'TLSv1.0   disabled' 'TLSv1.1   disabled' \
+        'TLSv1.2   enabled' 'TLSv1.3   enabled' 'Server supports TLS Fallback SCSV' \
+        'TLSv1.3 not vulnerable to heartbleed' 'TLSv1.2 not vulnerable to heartbleed'; do
+      grep -Fqx "$line" scan.txt || fail "missing: $line"
+    done
+    if grep -q '^ERROR' scan.err; then fail 'sslscan reported an error'; fi
+    {
+      echo '  Supported Server Cipher(s):'
+      printf 'Preferred TLSv1.3  256 bits  %-29s Curve P-256 DHE 256\n' TLS_AES_256_GCM_SHA384
+      printf 'Preferred TLSv1.2  128 bits  %-29s Curve P-256 DHE 256\n' ECDHE-ECDSA-AES128-GCM-SHA256
+      echo
+      echo '  Server Key Exchange Group(s):'
+      echo 'TLSv1.3  128 bits  secp256r1 (NIST P-256)'
+      echo 'TLSv1.2  128 bits  secp256r1 (NIST P-256)'
+      echo
+      echo '  SSL Certificate:'
+      echo 'Signature Algorithm: ecdsa-with-SHA256'
+      echo 'ECC Curve Name:      prime256v1'
+      echo 'ECC Key Strength:    128'
+      echo
+      echo 'Subject:  localhost'
+      echo 'Altnames: DNS:localhost'
+      echo 'Issuer:   localhost'
+    } > results.expected
+    sed -n '/^  Supported Server Cipher(s):$/,/^Issuer:/p' scan.txt > results.txt
+    cmp -s results.expected results.txt || { diff results.expected results.txt >&2 || true; fail 'unexpected results'; }
+    # Ubuntu's OpenSSL is built with zlib and Alpine's without compression,
+    # so the CRIME check only runs on Ubuntu. The server never compresses.
+    if grep -Fqx 'Compression disabled' scan.txt; then
+      grep -Fqx '  <compression supported="0" />' scan.xml || fail 'scan.xml has no <compression supported="0" />'
+    elif grep -Fqx 'OpenSSL version does not support compression' scan.txt; then
+      if grep -q '<compression' scan.xml; then fail 'scan.xml has a compression result'; fi
+    else
+      fail 'no compression result'
+    fi
+  - |
+    # The XML file of the previous scan.
+    fail() { echo "$1" >&2; cat scan.xml >&2; exit 1; }
+    for line in '<?xml version="1.0" encoding="UTF-8"?>' \
+        "<document title=\"SSLScan Results\" version=\"$VERSION\" web=\"http://github.com/rbsec/sslscan\">" \
+        ' <ssltest host="127.0.0.1" sniname="127.0.0.1" port="8443">' \
+        '  <protocol type="ssl" version="2" enabled="0" />' \
+        '  <protocol type="ssl" version="3" enabled="0" />' \
+        '  <protocol type="tls" version="1.0" enabled="0" />' \
+        '  <protocol type="tls" version="1.1" enabled="0" />' \
+        '  <protocol type="tls" version="1.2" enabled="1" />' \
+        '  <protocol type="tls" version="1.3" enabled="1" />' \
+        '  <fallback supported="1" />' \
+        '  <heartbleed sslversion="TLSv1.3" vulnerable="0" />' \
+        '  <heartbleed sslversion="TLSv1.2" vulnerable="0" />' \
+        '  <cipher status="preferred" sslversion="TLSv1.3" bits="256" cipher="TLS_AES_256_GCM_SHA384" id="0x1302" strength="strong" curve="P-256" ecdhebits="256" />' \
+        '  <cipher status="preferred" sslversion="TLSv1.2" bits="128" cipher="ECDHE-ECDSA-AES128-GCM-SHA256" id="0xC02B" strength="strong" curve="P-256" ecdhebits="256" />' \
+        '  <group sslversion="TLSv1.3" bits="128" name="secp256r1 (NIST P-256)" id="0x0017" strength="good" />' \
+        '  <group sslversion="TLSv1.2" bits="128" name="secp256r1 (NIST P-256)" id="0x0017" strength="good" />' \
+        '   <signature-algorithm>ecdsa-with-SHA256</signature-algorithm>' \
+        '   <pk error="false" type="EC" curve_name="prime256v1" bits="128" />' \
+        '   <subject><![CDATA[localhost]]></subject>' \
+        '   <altnames><![CDATA[DNS:localhost]]></altnames>' \
+        '   <issuer><![CDATA[localhost]]></issuer>' \
+        '   <self-signed>true</self-signed>' \
+        '   <expired>false</expired>' \
+        ' </ssltest>' '</document>'; do
+      grep -Fqx "$line" scan.xml || fail "missing: $line"
+    done
+    test "$(grep -c '<cipher ' scan.xml)" -eq 2 || fail 'expected two <cipher> elements'
+    test "$(grep -c '<group ' scan.xml)" -eq 2 || fail 'expected two <group> elements'
+    if grep -q '<error>' scan.xml; then fail 'scan.xml has an error'; fi
+examples:
+  - title: Scan the TLS setup of a web server
+    command: docker run --rm ghcr.io/randomcontainers/sslscan <host>
+  - title: Scan a mail server that starts TLS on port 587 and save the results as XML
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/sslscan --no-colour --xml=mail.xml --starttls-smtp <host>:587
+  - title: Scan every host or host:port listed in a file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/sslscan --no-colour --targets=hosts.txt
+  - title: Check the same server with Nmap's ssl-enum-ciphers script (default image)
+    command: docker run --rm --entrypoint nmap ghcr.io/randomcontainers/sslscan -Pn -p 443 --script ssl-enum-ciphers <host>
+combos:
+  - with: [nmap]
+    default: true
+    base: nmap
+    summary: sslscan with Nmap, Ncat and Nping, for finding the TLS ports of a host and checking them with both sslscan and Nmap's TLS scripts.
+    test:
+      - |
+        # Ncat serves TLS on loopback with its temporary RSA certificate and
+        # two TLS 1.2 cipher suites. sslscan and Nmap's ssl-enum-ciphers
+        # script must find the same protocol versions and TLS 1.2 suites.
+        ncat -l -k --ssl --ssl-ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384 \
+          -c 'echo ok' 127.0.0.1 8443 2> ncat.log &
+        i=0
+        until ncat -z 127.0.0.1 8443 2> /dev/null; do
+          i=$((i + 1))
+          [ "$i" -lt 30 ] || { echo "ncat is not listening" >&2; cat ncat.log >&2; exit 1; }
+          sleep 1
+        done
+        sslscan --no-colour --iana-names --xml=combo.xml 127.0.0.1:8443 > combo.txt 2> combo.err
+        nmap -n -Pn -p 8443 --script ssl-enum-ciphers -oN enum.txt 127.0.0.1 > /dev/null
+        printf '%s\n' TLSv1.2 TLSv1.3 > versions.expected
+        sed -n 's/^  <protocol type="tls" version="\(1\.[0-9]\)" enabled="1" \/>$/TLSv\1/p' combo.xml \
+          | LC_ALL=C sort > versions.sslscan
+        sed -n 's/^|   \(TLSv1\.[0-9]\): *$/\1/p' enum.txt | LC_ALL=C sort > versions.nmap
+        printf '%s\n' TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 > suites.expected
+        sed -n 's/^  <cipher status="[a-z]*" sslversion="TLSv1\.2" bits="[0-9]*" cipher="\([^"]*\)".*/\1/p' combo.xml \
+          | LC_ALL=C sort > suites.sslscan
+        awk '/^\|   TLSv1\.2:/ { p = 1; next } /^\|   [^ ]/ || /^\|_/ { p = 0 } p && $2 ~ /^TLS_/ { print $2 }' enum.txt \
+          | LC_ALL=C sort > suites.nmap
+        for f in versions.sslscan versions.nmap suites.sslscan suites.nmap; do
+          if ! cmp -s "${f%.*}.expected" "$f"; then
+            echo "$f differs from ${f%.*}.expected:" >&2
+            cat "$f" combo.txt enum.txt >&2
+            exit 1
+          fi
+        done
