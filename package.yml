@@ -15,13 +15,13 @@ upstream:
   tag-pattern: '^(\d+\.\d+\.\d+)$'
   version-template: '{1}'
   versioning: semver
-  version: 2.2.4
+  version: 2.2.5
   # The only release asset is a Windows build and the tags are not signed,
   # so the build clones the tag and checks that it is this commit.
   git:
     url: https://github.com/rbsec/sslscan.git
     tag: '{version}'
-    commit: ff6763d411e02fbf44a307a0f1492f2f0052807e
+    commit: 6a6469b38217d9295a0b85321cd5e9bd7876ff35
 image:
   entrypoint: [sslscan]
   cmd: [--help]
